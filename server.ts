@@ -131,47 +131,163 @@ async function replacePlaceholdersInDocx(docxBuffer: Buffer, caseData: any): Pro
   const docXmlPath = "word/document.xml";
   let docXml = await zip.file(docXmlPath)!.async("string");
 
-  // Replace placeholders inside <w:p>...</w:p> blocks to avoid split XML tag issues.
+  function unescapeXml(safe: string): string {
+    if (!safe) return "";
+    return safe
+      .replaceAll("&lt;", "<")
+      .replaceAll("&gt;", ">")
+      .replaceAll("&amp;", "&")
+      .replaceAll("&apos;", "'")
+      .replaceAll("&quot;", '"');
+  }
+
+  // Replace placeholders inside <w:p>...</w:p> blocks preserving formatting
   docXml = docXml.replace(/<w:p(?: [^>]*)?>([\s\S]*?)<\/w:p>/g, (pBlock, pContent) => {
-    // 1. Extract plain text of all <w:t> tags in this paragraph
-    const tTexts: string[] = [];
-    const tRegex = /<w:t(?: [^>]*)?>([\s\S]*?)<\/w:t>/g;
+    interface WTTag {
+      fullMatch: string;
+      attributes: string;
+      text: string;
+      startInPBlock: number;
+      endInPBlock: number;
+    }
+
+    const wtTags: WTTag[] = [];
+    const wtRegex = /<w:t([^>]*)>([\s\S]*?)<\/w:t>/g;
     let match;
-    while ((match = tRegex.exec(pContent)) !== null) {
-      tTexts.push(match[1]);
+    while ((match = wtRegex.exec(pBlock)) !== null) {
+      wtTags.push({
+        fullMatch: match[0],
+        attributes: match[1],
+        text: match[2],
+        startInPBlock: match.index,
+        endInPBlock: wtRegex.lastIndex,
+      });
     }
-    const plainText = tTexts.join("");
 
-    // If there is no open bracket, we don't have a placeholder in this paragraph.
-    if (!plainText.includes("[")) {
+    if (wtTags.length === 0) {
       return pBlock;
     }
 
-    // 2. Perform the replacement on plainText
-    const replacedText = performReplacementOnServer(plainText, caseData);
+    // Assemble plainText by decoding XML entities
+    let plainText = "";
+    interface CharObj {
+      value: string;
+      wtIndex: number;
+    }
+    const chars: CharObj[] = [];
 
-    // If the text didn't change, return original paragraph as-is
-    if (replacedText === plainText) {
+    for (let i = 0; i < wtTags.length; i++) {
+      const tag = wtTags[i];
+      const decodedText = unescapeXml(tag.text);
+      for (let j = 0; j < decodedText.length; j++) {
+        chars.push({
+          value: decodedText[j],
+          wtIndex: i,
+        });
+      }
+      plainText += decodedText;
+    }
+
+    const hasBracket = plainText.includes("[");
+    const hasSpecial = plainText.includes("KT. TRƯỞNG PHÒNG");
+    if (!hasBracket && !hasSpecial) {
       return pBlock;
     }
 
-    // 3. Preserve paragraph properties <w:pPr>...</w:pPr> if they exist
-    let pPr = "";
-    const pPrMatch = pContent.match(/<w:pPr(?: [^>]*)?>[\s\S]*?<\/w:pPr>/);
-    if (pPrMatch) {
-      pPr = pPrMatch[0];
+    // Check if the entire paragraph should be removed/filtered out by checking replaced text
+    const replacedParagraphText = performReplacementOnServer(plainText, caseData);
+    if (replacedParagraphText.trim() === "") {
+      // Clear text inside all <w:t> tags in this paragraph
+      let newPBlock = "";
+      let lastIdx = 0;
+      for (let i = 0; i < wtTags.length; i++) {
+        const tag = wtTags[i];
+        newPBlock += pBlock.substring(lastIdx, tag.startInPBlock);
+        newPBlock += `<w:t${tag.attributes}></w:t>`;
+        lastIdx = tag.endInPBlock;
+      }
+      newPBlock += pBlock.substring(lastIdx);
+      return newPBlock;
     }
 
-    // Escape text for safety inside XML
-    const escapedReplacedText = escapeXml(replacedText);
+    interface ReplacementMatch {
+      start: number;
+      end: number;
+      text: string;
+    }
+    const matches: ReplacementMatch[] = [];
 
-    // 4. Reconstruct the paragraph with single <w:r> containing the replaced text
-    const newPContent = `${pPr}<w:r><w:t xml:space="preserve">${escapedReplacedText}</w:t></w:r>`;
+    // Find all [placeholder] brackets
+    const bracketRegex = /\[[^\]]+\]/g;
+    let bMatch;
+    while ((bMatch = bracketRegex.exec(plainText)) !== null) {
+      matches.push({
+        start: bMatch.index,
+        end: bracketRegex.lastIndex,
+        text: bMatch[0],
+      });
+    }
 
-    // We keep the original <w:p> start tag and its attributes
-    const pTagMatch = pBlock.match(/^<w:p(?: [^>]*)?>/);
-    const pTag = pTagMatch ? pTagMatch[0] : "<w:p>";
-    return `${pTag}${newPContent}</w:p>`;
+    // Find special targets
+    const specialTargets = [
+      "KT. TRƯỞNG PHÒNG\nPHÓ TRƯỞNG PHÒNG",
+      "KT. TRƯỞNG PHÒNG\r\nPHÓ TRƯỞNG PHÒNG",
+      "KT. TRƯỞNG PHÒNG PHÓ TRƯỞNG PHÒNG"
+    ];
+    for (const target of specialTargets) {
+      let idx = 0;
+      while ((idx = plainText.indexOf(target, idx)) !== -1) {
+        const overlap = matches.some(existing => 
+          (idx >= existing.start && idx < existing.end) ||
+          (idx + target.length > existing.start && idx + target.length <= existing.end)
+        );
+        if (!overlap) {
+          matches.push({
+            start: idx,
+            end: idx + target.length,
+            text: target,
+          });
+        }
+        idx += target.length;
+      }
+    }
+
+    // Sort matches from left to right
+    matches.sort((a, b) => a.start - b.start);
+
+    // Apply the replacements to the chars array
+    for (const matchObj of matches) {
+      const replacementValue = performReplacementOnServer(matchObj.text, caseData);
+      
+      if (chars[matchObj.start]) {
+        chars[matchObj.start].value = replacementValue;
+      }
+      for (let k = matchObj.start + 1; k < matchObj.end; k++) {
+        if (chars[k]) {
+          chars[k].value = "";
+        }
+      }
+    }
+
+    // Reconstruct the text for each <w:t> tag
+    const newWtTexts: string[] = Array(wtTags.length).fill("");
+    for (const charObj of chars) {
+      newWtTexts[charObj.wtIndex] += charObj.value;
+    }
+
+    // Rebuild the paragraph XML block with updated <w:t> tags
+    let newPBlock = "";
+    let lastIdx = 0;
+    for (let i = 0; i < wtTags.length; i++) {
+      const tag = wtTags[i];
+      newPBlock += pBlock.substring(lastIdx, tag.startInPBlock);
+      
+      const escapedText = escapeXml(newWtTexts[i]);
+      newPBlock += `<w:t${tag.attributes}>${escapedText}</w:t>`;
+      lastIdx = tag.endInPBlock;
+    }
+    newPBlock += pBlock.substring(lastIdx);
+    return newPBlock;
   });
 
   zip.file(docXmlPath, docXml);
