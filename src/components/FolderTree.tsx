@@ -132,7 +132,8 @@ pause`;
         body: JSON.stringify({
           fieldFolder,
           caseFolder,
-          files: filesToExport
+          files: filesToExport,
+          caseData: selectedCase
         })
       });
 

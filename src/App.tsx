@@ -16,11 +16,14 @@ import {
   BookOpen,
   Info
 } from 'lucide-react';
-import { CaseFile } from './types';
+import { CaseFile, FIELD_FOLDERS } from './types';
 import CaseForm from './components/CaseForm';
 import Dashboard from './components/Dashboard';
 import FolderTree from './components/FolderTree';
 import { downloadCaseFolderZip } from './lib/zipGenerator';
+import { DEFAULT_TEMPLATES } from './lib/defaultTemplates';
+import { performReplacement } from './lib/caseUtils';
+import { generateDocxBlob } from './lib/docxGenerator';
 
 export default function App() {
   const [cases, setCases] = useState<CaseFile[]>([]);
@@ -62,9 +65,61 @@ export default function App() {
     fetchCases();
   }, []);
 
+  // Helper to automatically generate and export case documents directly to physical disk
+  const autoExportCaseToDisk = async (caseObj: CaseFile) => {
+    try {
+      const filesToExport = [];
+      for (const template of DEFAULT_TEMPLATES) {
+        const replacedText = performReplacement(template.content, caseObj);
+        const docxBlob = await generateDocxBlob(replacedText);
+        
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            const result = reader.result as string;
+            resolve(result.split(',')[1]);
+          };
+          reader.onerror = reject;
+          reader.readAsDataURL(docxBlob);
+        });
+
+        filesToExport.push({
+          filename: template.filename,
+          contentBase64: base64
+        });
+      }
+
+      const fieldFolder = FIELD_FOLDERS[caseObj.field];
+      const caseFolder = `${caseObj.caseNumber}_GT-${caseObj.caseYearSuffix}`.replace('/', '_');
+
+      const res = await fetch('/api/export-case', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fieldFolder,
+          caseFolder,
+          files: filesToExport,
+          caseData: caseObj
+        })
+      });
+
+      if (!res.ok) {
+        const errData = await res.json();
+        throw new Error(errData.error || 'Yêu cầu xuất thư mục vật lý thất bại.');
+      }
+
+      const data = await res.json();
+      return data.path;
+    } catch (err: any) {
+      console.error('Lỗi tự động tạo thư mục/biểu mẫu trên ổ cứng:', err);
+      throw err;
+    }
+  };
+
   // Create or Update a Case
   const handleFormSubmit = async (formData: Omit<CaseFile, 'id' | 'createdAt' | 'status'>) => {
     try {
+      let savedCase: CaseFile;
       if (editingCase) {
         // Mode: UPDATE
         const updatedCase: CaseFile = {
@@ -79,7 +134,7 @@ export default function App() {
         });
 
         if (!res.ok) throw new Error('Không thể cập nhật hồ sơ');
-        const savedCase = await res.json();
+        savedCase = await res.json();
         
         setCases(prev => prev.map(c => c.id === savedCase.id ? savedCase : c));
         setSelectedCase(savedCase);
@@ -106,12 +161,26 @@ export default function App() {
         });
 
         if (!res.ok) throw new Error('Không thể lưu hồ sơ mới');
-        const savedCase = await res.json();
+        savedCase = await res.json();
 
         setCases(prev => [...prev, savedCase]);
         setSelectedCase(savedCase);
       }
       
+      // Auto-trigger export to physical disk
+      try {
+        const physicalPath = await autoExportCaseToDisk(savedCase);
+        const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+        if (isLocal) {
+          alert(`Đã lưu thành công dữ liệu hồ sơ và TỰ ĐỘNG TẠO THƯ MỤC VẬT LÝ kèm 8 file văn bản tại:\n${physicalPath}`);
+        } else {
+          alert(`Đã lưu hồ sơ thành công trên đám mây! Dữ liệu này sẽ tự động đồng bộ tức thì về ứng dụng Windows và tự động tạo thư mục kèm đầy đủ 8 file tài liệu trên ổ đĩa vật lý của bạn.`);
+        }
+      } catch (exportErr: any) {
+        console.warn('Lỗi tự động tạo thư mục/văn bản vật lý:', exportErr);
+        alert(`Dữ liệu hồ sơ đã được lưu, nhưng không thể tự động tạo thư mục trên ổ đĩa vật lý D:.\n\nChi tiết: ${exportErr.message || 'Môi trường không hỗ trợ.'}`);
+      }
+
       // Flash tab to dashboard to view the result
       setActiveTab('dashboard');
     } catch (err: any) {

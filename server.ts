@@ -2,6 +2,347 @@ import express from "express";
 import path from "path";
 import fs from "fs";
 import { createServer as createViteServer } from "vite";
+import JSZip from "jszip";
+
+function escapeXml(unsafe: string): string {
+  if (!unsafe) return "";
+  return unsafe.replace(/[<>&'"]/g, (c) => {
+    switch (c) {
+      case "<": return "&lt;";
+      case ">": return "&gt;";
+      case "&": return "&amp;";
+      case "'": return "&apos;";
+      case '"': return "&quot;";
+      default: return c;
+    }
+  });
+}
+
+function performReplacementOnServer(templateContent: string, caseData: any): string {
+  let result = templateContent;
+
+  // 1. Common Fields
+  result = result.replaceAll("[Số đăng ký]", caseData.regNumber || "");
+  result = result.replaceAll("[Quyết định lập số]", String(caseData.createDecisionNo || ""));
+  result = result.replaceAll("[Quyết định trưng cầu số]", caseData.decisionNo || "");
+
+  const agency = caseData.requestingAgency === "Khác" 
+    ? (caseData.requestingAgencyOther || "") 
+    : caseData.requestingAgency;
+  result = result.replaceAll("[Cơ quan trưng cầu]", agency);
+
+  result = result.replaceAll("[Trích yếu]", caseData.brief || "");
+  result = result.replaceAll("[Vụ số]", `${caseData.caseNumber}/GT-${caseData.caseYearSuffix}`);
+  result = result.replaceAll("[Vụ số chỉ lấy số]", String(caseData.caseNumber || ""));
+
+  // Case Opening Date based on ticked option (isOpenDateReceived vs isOpenDateStart)
+  const openingDateStr = caseData.isOpenDateReceived ? caseData.receivedDate : caseData.startDate;
+  if (openingDateStr) {
+    const openingDate = new Date(openingDateStr);
+    if (!isNaN(openingDate.getTime())) {
+      const dd = String(openingDate.getDate()).padStart(2, "0");
+      const mm = String(openingDate.getMonth() + 1).padStart(2, "0");
+      const yyyy = String(openingDate.getFullYear());
+      result = result.replaceAll("[dd]", dd);
+      result = result.replaceAll("[mm]", mm);
+      result = result.replaceAll("[yyyy]", yyyy);
+    }
+  }
+
+  // 2. Examiners
+  const gdv1 = caseData.examiners?.[0] || { name: "", rank: "", position: "" };
+  result = result.replaceAll("[Họ và tên GĐV]", gdv1.name || "");
+  result = result.replaceAll("[Cấp bậc GĐV]", gdv1.rank || "");
+  result = result.replaceAll("[Chức vụ GĐV]", gdv1.position || "");
+
+  // Specific variables for File 4 (Quyết định phân công)
+  result = result.replaceAll("[Cấp bậc GĐV 1]", gdv1.rank || "");
+  result = result.replaceAll("[Họ và tên GĐV 1]", gdv1.name || "");
+
+  const gdv2 = caseData.examiners?.[1];
+  if (gdv2) {
+    result = result.replaceAll("[Cấp bậc GĐV 2]", gdv2.rank || "");
+    result = result.replaceAll("[Họ và tên GĐV 2]", gdv2.name || "");
+  } else {
+    // Remove lines with Examiner 2 placeholders
+    result = result.split("\n")
+      .filter(line => !line.includes("[Cấp bậc GĐV 2]") && !line.includes("[Họ và tên GĐV 2]"))
+      .join("\n");
+  }
+
+  // Assistants
+  const assistant1 = caseData.assistants?.[0] || "";
+  result = result.replaceAll("[Trợ lý 1]", assistant1);
+
+  const assistant2 = caseData.assistants?.[1];
+  if (assistant2) {
+    result = result.replaceAll("[Trợ lý 2]", assistant2);
+  } else {
+    // Remove lines with Assistant 2 placeholders
+    result = result.split("\n")
+      .filter(line => !line.includes("[Trợ lý 2]"))
+      .join("\n");
+  }
+
+  // Dates formatted
+  if (caseData.startDate) {
+    const sD = new Date(caseData.startDate);
+    if (!isNaN(sD.getTime())) {
+      const formatted = `${String(sD.getDate()).padStart(2, "0")}/${String(sD.getMonth() + 1).padStart(2, "0")}/${sD.getFullYear()}`;
+      result = result.replaceAll("[Ngày bắt đầu]", formatted);
+    }
+  }
+  if (caseData.endDate) {
+    const eD = new Date(caseData.endDate);
+    if (!isNaN(eD.getTime())) {
+      const formatted = `${String(eD.getDate()).padStart(2, "0")}/${String(eD.getMonth() + 1).padStart(2, "0")}/${eD.getFullYear()}`;
+      result = result.replaceAll("[Ngày kết thúc]", formatted);
+    }
+  }
+
+  // Received date year & +60 years
+  if (caseData.receivedDate) {
+    const rD = new Date(caseData.receivedDate);
+    if (!isNaN(rD.getTime())) {
+      const year = rD.getFullYear();
+      result = result.replaceAll("[yyyy]", String(year));
+      result = result.replaceAll("[yyyy+60]", String(year + 60));
+    }
+  }
+
+  // 3. Leader
+  if (caseData.leader) {
+    result = result.replaceAll("[Họ và tên lãnh đạo]", caseData.leader.name || "");
+    result = result.replaceAll("[Cấp bậc lãnh đạo]", caseData.leader.rank || "");
+    result = result.replaceAll("[Chức vụ lãnh đạo]", caseData.leader.position || "");
+
+    // KT. TRƯỞNG PHÒNG replacement
+    if (caseData.leader.position === "Trưởng phòng") {
+      result = result.replaceAll("KT. TRƯỞNG PHÒNG\nPHÓ TRƯỞNG PHÒNG", "TRƯỞNG PHÒNG");
+      result = result.replaceAll("KT. TRƯỞNG PHÒNG\r\nPHÓ TRƯỞNG PHÒNG", "TRƯỞNG PHÒNG");
+    }
+  }
+
+  return result;
+}
+
+async function replacePlaceholdersInDocx(docxBuffer: Buffer, caseData: any): Promise<Buffer> {
+  const zip = await JSZip.loadAsync(docxBuffer);
+  const docXmlPath = "word/document.xml";
+  let docXml = await zip.file(docXmlPath)!.async("string");
+
+  // Replace placeholders inside <w:p>...</w:p> blocks to avoid split XML tag issues.
+  docXml = docXml.replace(/<w:p(?: [^>]*)?>([\s\S]*?)<\/w:p>/g, (pBlock, pContent) => {
+    // 1. Extract plain text of all <w:t> tags in this paragraph
+    const tTexts: string[] = [];
+    const tRegex = /<w:t(?: [^>]*)?>([\s\S]*?)<\/w:t>/g;
+    let match;
+    while ((match = tRegex.exec(pContent)) !== null) {
+      tTexts.push(match[1]);
+    }
+    const plainText = tTexts.join("");
+
+    // If there is no open bracket, we don't have a placeholder in this paragraph.
+    if (!plainText.includes("[")) {
+      return pBlock;
+    }
+
+    // 2. Perform the replacement on plainText
+    const replacedText = performReplacementOnServer(plainText, caseData);
+
+    // If the text didn't change, return original paragraph as-is
+    if (replacedText === plainText) {
+      return pBlock;
+    }
+
+    // 3. Preserve paragraph properties <w:pPr>...</w:pPr> if they exist
+    let pPr = "";
+    const pPrMatch = pContent.match(/<w:pPr(?: [^>]*)?>[\s\S]*?<\/w:pPr>/);
+    if (pPrMatch) {
+      pPr = pPrMatch[0];
+    }
+
+    // Escape text for safety inside XML
+    const escapedReplacedText = escapeXml(replacedText);
+
+    // 4. Reconstruct the paragraph with single <w:r> containing the replaced text
+    const newPContent = `${pPr}<w:r><w:t xml:space="preserve">${escapedReplacedText}</w:t></w:r>`;
+
+    // We keep the original <w:p> start tag and its attributes
+    const pTagMatch = pBlock.match(/^<w:p(?: [^>]*)?>/);
+    const pTag = pTagMatch ? pTagMatch[0] : "<w:p>";
+    return `${pTag}${newPContent}</w:p>`;
+  });
+
+  zip.file(docXmlPath, docXml);
+  return await zip.generateAsync({ type: "nodebuffer" });
+}
+
+function findTemplateFile(filename: string, DATA_DIR: string): string | null {
+  const templatesDir = path.join(DATA_DIR, "BIEUMAU");
+  if (!fs.existsSync(templatesDir)) return null;
+
+  // Try exact match
+  let fullPath = path.join(templatesDir, filename);
+  if (fs.existsSync(fullPath)) return fullPath;
+
+  // Try replacing .doc with .docx or vice-versa
+  if (filename.endsWith(".doc")) {
+    const alternative = filename + "x";
+    fullPath = path.join(templatesDir, alternative);
+    if (fs.existsSync(fullPath)) return fullPath;
+  } else if (filename.endsWith(".docx")) {
+    const alternative = filename.slice(0, -1);
+    fullPath = path.join(templatesDir, alternative);
+    if (fs.existsSync(fullPath)) return fullPath;
+  }
+
+  // Fallback: search for a file in BIEUMAU that contains the same prefix (e.g. "1_B3-", "2_B4-", etc.)
+  try {
+    const files = fs.readdirSync(templatesDir);
+    const prefix = filename.split("-")[0] || filename.substring(0, 4);
+    const found = files.find(f => f.toLowerCase().startsWith(prefix.toLowerCase()));
+    if (found) {
+      return path.join(templatesDir, found);
+    }
+  } catch (e) {
+    console.error("Error searching in BIEUMAU folder:", e);
+  }
+
+  return null;
+}
+
+async function generateCaseFilesLocally(caseObj: any, DATA_DIR: string) {
+  if (caseObj.isDeleted) return;
+
+  const FIELD_FOLDERS: Record<string, string> = {
+    DUONGVAN: "DUONGVAN",
+    TAILIEU: "TAILIEU",
+    SUNGDAN: "SUNGDAN",
+  };
+
+  const fieldFolder = FIELD_FOLDERS[caseObj.field] || caseObj.field;
+  if (!fieldFolder) return;
+
+  const caseFolder = `${caseObj.caseNumber}_GT-${caseObj.caseYearSuffix}`.replace('/', '_');
+  const targetDir = path.join(DATA_DIR, fieldFolder, caseFolder);
+
+  if (!fs.existsSync(targetDir)) {
+    fs.mkdirSync(targetDir, { recursive: true });
+  }
+
+  // List of the 8 default documents
+  const templates = [
+    "1_B3-THONG KE TAI LIEU CO TRONG HO SO.docx",
+    "2_B4-DANH SACH NGUOI NGHIEN CUU HO SO.docx",
+    "3_B1-QUYET DINH LAP HO SO.docx",
+    "4_QUYET DINH PHAN CONG.docx",
+    "5_B1-QUYET DINH KET THUC HO SO.docx",
+    "6_B15-BAN DINH THOI HAN BAO QUAN HO SO.docx",
+    "7_PHIEU CHAM DIEM.docx",
+    "X_B11-THONG BAO THONG TIN VE HO SO.doc"
+  ];
+
+  for (const filename of templates) {
+    const filePath = path.join(targetDir, filename);
+    const templatePath = findTemplateFile(filename, DATA_DIR);
+    if (templatePath) {
+      try {
+        const templateBuffer = fs.readFileSync(templatePath);
+        const processedBuffer = await replacePlaceholdersInDocx(templateBuffer, caseObj);
+        fs.writeFileSync(filePath, processedBuffer);
+        console.log(`[Auto-Sync] Đã tự động tạo/cập nhật tài liệu: ${filename} -> ${filePath}`);
+      } catch (err) {
+        console.error(`[Auto-Sync] Lỗi khi tạo tài liệu tự động cho ${filename}:`, err);
+      }
+    } else {
+      console.warn(`[Auto-Sync] Không thấy tệp mẫu BIEUMAU cho ${filename} tại ${DATA_DIR}/BIEUMAU`);
+    }
+  }
+}
+
+let isSyncing = false;
+
+async function syncWithCloud(DATA_DIR: string, CASES_FILE: string) {
+  // If we are running on Cloud Run, process.env.K_SERVICE is set.
+  // We only run outgoing synchronization if we are running locally (Windows App).
+  if (process.env.K_SERVICE) {
+    return;
+  }
+
+  if (isSyncing) return;
+  isSyncing = true;
+
+  try {
+    const CLOUD_URL = process.env.CLOUD_URL || "https://ais-pre-xkhzcjnlv5ewzetdbzqmah-965793150291.asia-east1.run.app";
+    
+    if (!fs.existsSync(CASES_FILE)) {
+      isSyncing = false;
+      return;
+    }
+    const localData = fs.readFileSync(CASES_FILE, "utf-8");
+    const localCases = JSON.parse(localData);
+
+    const response = await fetch(`${CLOUD_URL}/api/sync-bulk`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cases: localCases }),
+    });
+
+    if (!response.ok) {
+      throw new Error(`Cloud server returned HTTP ${response.status}`);
+    }
+
+    const result = await response.json();
+    const mergedCases = result.cases;
+
+    if (Array.isArray(mergedCases)) {
+      const localMap = new Map<string, any>(localCases.map((c: any) => [c.id, c]));
+      let localChanged = false;
+
+      for (const mCase of mergedCases) {
+        const local = localMap.get(mCase.id);
+        const mTime = new Date(mCase.updatedAt || mCase.createdAt || 0).getTime();
+        const lTime = local ? new Date(local.updatedAt || local.createdAt || 0).getTime() : 0;
+
+        if (!local || mTime > lTime || local.isDeleted !== mCase.isDeleted) {
+          localMap.set(mCase.id, mCase);
+          localChanged = true;
+
+          if (!mCase.isDeleted) {
+            // Generate/compile the 8 files locally on disk
+            await generateCaseFilesLocally(mCase, DATA_DIR);
+          } else {
+            // Clean up files locally on disk
+            const FIELD_FOLDERS: Record<string, string> = {
+              DUONGVAN: "DUONGVAN",
+              TAILIEU: "TAILIEU",
+              SUNGDAN: "SUNGDAN",
+            };
+            const fieldFolder = FIELD_FOLDERS[mCase.field] || mCase.field;
+            if (fieldFolder) {
+              const caseFolder = `${mCase.caseNumber}_GT-${mCase.caseYearSuffix}`.replace('/', '_');
+              const targetDir = path.join(DATA_DIR, fieldFolder, caseFolder);
+              if (fs.existsSync(targetDir)) {
+                fs.rmSync(targetDir, { recursive: true, force: true });
+                console.log(`[Auto-Sync] Đã dọn dẹp thư mục bị xóa: ${targetDir}`);
+              }
+            }
+          }
+        }
+      }
+
+      if (localChanged) {
+        fs.writeFileSync(CASES_FILE, JSON.stringify(Array.from(localMap.values()), null, 2), "utf-8");
+        console.log("[Auto-Sync] Đồng bộ thành công: Cơ sở dữ liệu nội bộ đã cập nhật đồng nhất.");
+      }
+    }
+  } catch (err: any) {
+    console.error("[Auto-Sync] Lỗi trong lúc đồng bộ đám mây:", err.message);
+  } finally {
+    isSyncing = false;
+  }
+}
 
 async function startServer() {
   const app = express();
@@ -24,7 +365,10 @@ async function startServer() {
   app.get("/api/cases", (req, res) => {
     try {
       const data = fs.readFileSync(CASES_FILE, "utf-8");
-      res.json(JSON.parse(data));
+      const cases = JSON.parse(data);
+      // Filter out soft-deleted cases from frontend view
+      const activeCases = cases.filter((c: any) => !c.isDeleted);
+      res.json(activeCases);
     } catch (error) {
       console.error("Error reading cases:", error);
       res.status(500).json({ error: "Cannot read cases database" });
@@ -37,10 +381,19 @@ async function startServer() {
       if (!newCase || !newCase.id) {
         return res.status(400).json({ error: "Invalid case data" });
       }
+      
+      // Stamp modified timestamp
+      newCase.updatedAt = new Date().toISOString();
+      newCase.isDeleted = false;
+
       const data = fs.readFileSync(CASES_FILE, "utf-8");
       const cases = JSON.parse(data);
       cases.push(newCase);
       fs.writeFileSync(CASES_FILE, JSON.stringify(cases, null, 2), "utf-8");
+
+      // Trigger cloud sync instantly in the background
+      syncWithCloud(DATA_DIR, CASES_FILE).catch(console.error);
+
       res.status(201).json(newCase);
     } catch (error) {
       console.error("Error creating case:", error);
@@ -52,14 +405,23 @@ async function startServer() {
     try {
       const { id } = req.params;
       const updatedCase = req.body;
+      
+      // Stamp modified timestamp
+      updatedCase.updatedAt = new Date().toISOString();
+
       const data = fs.readFileSync(CASES_FILE, "utf-8");
       const cases = JSON.parse(data);
       const index = cases.findIndex((c: any) => c.id === id);
       if (index === -1) {
         return res.status(404).json({ error: "Case not found" });
       }
+      
       cases[index] = { ...cases[index], ...updatedCase };
       fs.writeFileSync(CASES_FILE, JSON.stringify(cases, null, 2), "utf-8");
+
+      // Trigger cloud sync instantly in the background
+      syncWithCloud(DATA_DIR, CASES_FILE).catch(console.error);
+
       res.json(cases[index]);
     } catch (error) {
       console.error("Error updating case:", error);
@@ -71,13 +433,36 @@ async function startServer() {
     try {
       const { id } = req.params;
       const data = fs.readFileSync(CASES_FILE, "utf-8");
-      let cases = JSON.parse(data);
-      const initialLength = cases.length;
-      cases = cases.filter((c: any) => c.id !== id);
-      if (cases.length === initialLength) {
+      const cases = JSON.parse(data);
+      const index = cases.findIndex((c: any) => c.id === id);
+      if (index === -1) {
         return res.status(404).json({ error: "Case not found" });
       }
+
+      // Perform soft delete for sync compatibility
+      cases[index].isDeleted = true;
+      cases[index].updatedAt = new Date().toISOString();
       fs.writeFileSync(CASES_FILE, JSON.stringify(cases, null, 2), "utf-8");
+
+      // Physically delete the local directory on Windows
+      if (!process.env.K_SERVICE && cases[index].field) {
+        const FIELD_FOLDERS: Record<string, string> = {
+          DUONGVAN: "DUONGVAN",
+          TAILIEU: "TAILIEU",
+          SUNGDAN: "SUNGDAN",
+        };
+        const fieldFolder = FIELD_FOLDERS[cases[index].field] || cases[index].field;
+        const caseFolder = `${cases[index].caseNumber}_GT-${cases[index].caseYearSuffix}`.replace('/', '_');
+        const targetDir = path.join(DATA_DIR, fieldFolder, caseFolder);
+        if (fs.existsSync(targetDir)) {
+          fs.rmSync(targetDir, { recursive: true, force: true });
+          console.log(`[Auto-Sync] Đã xóa thư mục vật lý do hồ sơ bị xóa: ${targetDir}`);
+        }
+      }
+
+      // Trigger cloud sync instantly in the background
+      syncWithCloud(DATA_DIR, CASES_FILE).catch(console.error);
+
       res.json({ success: true, message: "Case deleted successfully" });
     } catch (error) {
       console.error("Error deleting case:", error);
@@ -85,10 +470,57 @@ async function startServer() {
     }
   });
 
+  // Bulk Sync route for two-way synchronization
+  app.post("/api/sync-bulk", (req, res) => {
+    try {
+      const { cases: incomingCases } = req.body;
+      if (!incomingCases || !Array.isArray(incomingCases)) {
+        return res.status(400).json({ error: "Invalid sync data" });
+      }
+
+      const data = fs.readFileSync(CASES_FILE, "utf-8");
+      const localCases = JSON.parse(data);
+      const localMap = new Map<string, any>(localCases.map((c: any) => [c.id, c]));
+
+      let localChanged = false;
+
+      for (const inc of incomingCases as any[]) {
+        if (!inc.id) continue;
+        const local = localMap.get(inc.id);
+
+        if (!local) {
+          // Case only exists on remote
+          localMap.set(inc.id, inc);
+          localChanged = true;
+        } else {
+          // Compare timestamps
+          const incTime = new Date(inc.updatedAt || inc.createdAt || 0).getTime();
+          const localTime = new Date(local.updatedAt || local.createdAt || 0).getTime();
+
+          if (incTime > localTime) {
+            localMap.set(inc.id, { ...local, ...inc });
+            localChanged = true;
+          }
+        }
+      }
+
+      const mergedCases = Array.from(localMap.values());
+
+      if (localChanged) {
+        fs.writeFileSync(CASES_FILE, JSON.stringify(mergedCases, null, 2), "utf-8");
+      }
+
+      res.json({ cases: mergedCases });
+    } catch (error) {
+      console.error("Error in sync-bulk:", error);
+      res.status(500).json({ error: "Cannot process bulk synchronization" });
+    }
+  });
+
   // Export case folders and files directly to physical disk (e.g. D:\GIAMDINH)
   app.post("/api/export-case", async (req, res) => {
     try {
-      const { fieldFolder, caseFolder, files } = req.body;
+      const { fieldFolder, caseFolder, files, caseData } = req.body;
       if (!fieldFolder || !caseFolder || !files || !Array.isArray(files)) {
         return res.status(400).json({ error: "Thiếu thông tin xuất dữ liệu" });
       }
@@ -103,8 +535,29 @@ async function startServer() {
 
       for (const file of files) {
         const filePath = path.join(targetDir, file.filename);
-        const buffer = Buffer.from(file.contentBase64, "base64");
-        fs.writeFileSync(filePath, buffer);
+        let fileWritten = false;
+
+        // If template exists on the server, load it, replace placeholders, and write
+        if (caseData) {
+          const templatePath = findTemplateFile(file.filename, DATA_DIR);
+          if (templatePath) {
+            try {
+              const templateBuffer = fs.readFileSync(templatePath);
+              const processedBuffer = await replacePlaceholdersInDocx(templateBuffer, caseData);
+              fs.writeFileSync(filePath, processedBuffer);
+              fileWritten = true;
+              console.log(`Đã xuất tệp thành công từ biểu mẫu mẫu: ${templatePath} -> ${filePath}`);
+            } catch (err) {
+              console.error(`Lỗi khi sử dụng biểu mẫu mẫu ${templatePath} cho tệp ${file.filename}, sử dụng bản tạo sẵn:`, err);
+            }
+          }
+        }
+
+        // Fallback: if template was not found or failed, write the client-generated docx
+        if (!fileWritten) {
+          const buffer = Buffer.from(file.contentBase64, "base64");
+          fs.writeFileSync(filePath, buffer);
+        }
       }
 
       res.json({ success: true, path: targetDir });
@@ -134,6 +587,17 @@ async function startServer() {
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on port ${PORT}`);
+    
+    // Periodically run cloud sync if running as a local client (Windows app server)
+    if (!process.env.K_SERVICE) {
+      console.log("[Auto-Sync] Đã khởi chạy vòng lặp đồng bộ hóa tự động (mỗi 5 giây)...");
+      // Initial sync on startup
+      syncWithCloud(DATA_DIR, CASES_FILE).catch(console.error);
+      // Scheduled sync every 5 seconds
+      setInterval(() => {
+        syncWithCloud(DATA_DIR, CASES_FILE).catch(console.error);
+      }, 5000);
+    }
   });
 }
 
