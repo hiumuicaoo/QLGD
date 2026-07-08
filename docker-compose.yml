@@ -1,0 +1,26 @@
+version: "3.8"
+
+services:
+  giamdinh-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: giamdinh_dashboard
+    restart: always
+    ports:
+      # Maps port 3092 of the host/server (or Tailscale IP) to port 3000 of the container
+      - "3092:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - DATA_DIR=/app/data
+      # Add your Gemini API key here if you use AI features
+      # - GEMINI_API_KEY=your_gemini_api_key
+    volumes:
+      # Persistent storage: maps a local directory on your server to the container's data directory.
+      # Replace './data' with a physical disk path like '/mnt/d/GIAMDINH' or '/opt/giamdinh/data' if needed.
+      - ./data:/app/data
+
+# Alternative: Tailscale network sidecar configuration
+# If you want to route this container ENTIRELY through Tailscale, 
+# you can use a Tailscale sidecar container. See instructions in HUONG_DAN_TRIEN_KHAI.md.

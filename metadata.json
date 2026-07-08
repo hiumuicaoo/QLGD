@@ -1,0 +1,6 @@
+{
+  "name": "Quản lý hồ sơ giám định",
+  "description": "Phần mềm quản lý hồ sơ giám định, tự động tạo thư mục và điền thông tin vào các biểu mẫu giám định.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
