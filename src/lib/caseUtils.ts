@@ -148,6 +148,8 @@ export function performReplacement(templateContent: string, caseData: CaseFile):
   if (caseData.leader.position === 'Trưởng phòng') {
     result = result.replaceAll('KT. TRƯỞNG PHÒNG\nPHÓ TRƯỞNG PHÒNG', 'TRƯỞNG PHÒNG');
     result = result.replaceAll('KT. TRƯỞNG PHÒNG\r\nPHÓ TRƯỞNG PHÒNG', 'TRƯỞNG PHÒNG');
+    result = result.replaceAll('KT. TRƯỞNG PHÒNG', 'TRƯỞNG PHÒNG');
+    result = result.replaceAll('PHÓ TRƯỞNG PHÒNG', '');
   }
 
   return result;

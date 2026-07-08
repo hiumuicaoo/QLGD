@@ -59,7 +59,7 @@ Danh mục 8 biểu mẫu đi kèm:
 5. 5_B1-QUYET DINH KET THUC HO SO.docx
 6. 6_B15-BAN DINH THOI HAN BAO QUAN HO SO.docx
 7. 7_PHIEU CHAM DIEM.docx
-8. X_B11-THONG BAO THONG TIN VE HO SO GDTP.doc
+8. X_B11-THONG BAO THONG TIN VE HO SO GDTP.docx
 
 Hệ thống được thiết kế đồng bộ bởi Google AI Studio Build.
 `;

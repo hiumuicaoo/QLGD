@@ -193,7 +193,7 @@ PHÓ TRƯỞNG PHÒNG
   },
   {
     id: 'thong_bao_thong_tin',
-    filename: 'X_B11-THONG BAO THONG TIN VE HO SO GDTP.doc',
+    filename: 'X_B11-THONG BAO THONG TIN VE HO SO GDTP.docx',
     title: 'Thông báo thông tin về hồ sơ GDTP',
     content: `CÔNG AN TỈNH KHÁNH HÒA
 PHÒNG KỸ THUẬT HÌNH SỰ

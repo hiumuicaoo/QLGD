@@ -6,16 +6,12 @@ import JSZip from "jszip";
 
 function escapeXml(unsafe: string): string {
   if (!unsafe) return "";
-  return unsafe.replace(/[<>&'"]/g, (c) => {
-    switch (c) {
-      case "<": return "&lt;";
-      case ">": return "&gt;";
-      case "&": return "&amp;";
-      case "'": return "&apos;";
-      case '"': return "&quot;";
-      default: return c;
-    }
-  });
+  return unsafe
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/'/g, "&apos;")
+    .replace(/"/g, "&quot;");
 }
 
 function performReplacementOnServer(templateContent: string, caseData: any): string {
@@ -120,6 +116,8 @@ function performReplacementOnServer(templateContent: string, caseData: any): str
     if (caseData.leader.position === "Trưởng phòng") {
       result = result.replaceAll("KT. TRƯỞNG PHÒNG\nPHÓ TRƯỞNG PHÒNG", "TRƯỞNG PHÒNG");
       result = result.replaceAll("KT. TRƯỞNG PHÒNG\r\nPHÓ TRƯỞNG PHÒNG", "TRƯỞNG PHÒNG");
+      result = result.replaceAll("KT. TRƯỞNG PHÒNG", "TRƯỞNG PHÒNG");
+      result = result.replaceAll("PHÓ TRƯỞNG PHÒNG", "");
     }
   }
 
@@ -134,15 +132,18 @@ async function replacePlaceholdersInDocx(docxBuffer: Buffer, caseData: any): Pro
   function unescapeXml(safe: string): string {
     if (!safe) return "";
     return safe
-      .replaceAll("&lt;", "<")
-      .replaceAll("&gt;", ">")
-      .replaceAll("&amp;", "&")
-      .replaceAll("&apos;", "'")
-      .replaceAll("&quot;", '"');
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&apos;/g, "'")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&#x27;/g, "'")
+      .replace(/&#x22;/g, '"')
+      .replace(/&amp;/g, "&"); // Keep & last to prevent double-unescaping
   }
 
   // Replace placeholders inside <w:p>...</w:p> blocks preserving formatting
-  docXml = docXml.replace(/<w:p(?: [^>]*)?>([\s\S]*?)<\/w:p>/g, (pBlock, pContent) => {
+  docXml = docXml.replace(/<w:p(?:\s[^>]*)?>([\s\S]*?)<\/w:p>/g, (pBlock, pContent) => {
     interface WTTag {
       fullMatch: string;
       attributes: string;
@@ -194,20 +195,26 @@ async function replacePlaceholdersInDocx(docxBuffer: Buffer, caseData: any): Pro
       return pBlock;
     }
 
+    // Check for optional placeholders that require paragraph removal
+    const hasGdv2Placeholder = plainText.includes("[Cấp bậc GĐV 2]") || plainText.includes("[Họ và tên GĐV 2]");
+    if (hasGdv2Placeholder && (!caseData.examiners || !caseData.examiners[1])) {
+      return "";
+    }
+
+    const hasAssistant2Placeholder = plainText.includes("[Trợ lý 2]");
+    if (hasAssistant2Placeholder && (!caseData.assistants || !caseData.assistants[1])) {
+      return "";
+    }
+
+    const hasAssistant1Placeholder = plainText.includes("[Trợ lý 1]");
+    if (hasAssistant1Placeholder && (!caseData.assistants || !caseData.assistants[0])) {
+      return "";
+    }
+
     // Check if the entire paragraph should be removed/filtered out by checking replaced text
     const replacedParagraphText = performReplacementOnServer(plainText, caseData);
     if (replacedParagraphText.trim() === "") {
-      // Clear text inside all <w:t> tags in this paragraph
-      let newPBlock = "";
-      let lastIdx = 0;
-      for (let i = 0; i < wtTags.length; i++) {
-        const tag = wtTags[i];
-        newPBlock += pBlock.substring(lastIdx, tag.startInPBlock);
-        newPBlock += `<w:t${tag.attributes}></w:t>`;
-        lastIdx = tag.endInPBlock;
-      }
-      newPBlock += pBlock.substring(lastIdx);
-      return newPBlock;
+      return ""; // Completely remove the paragraph
     }
 
     interface ReplacementMatch {
@@ -356,7 +363,7 @@ async function generateCaseFilesLocally(caseObj: any, DATA_DIR: string) {
     "5_B1-QUYET DINH KET THUC HO SO.docx",
     "6_B15-BAN DINH THOI HAN BAO QUAN HO SO.docx",
     "7_PHIEU CHAM DIEM.docx",
-    "X_B11-THONG BAO THONG TIN VE HO SO.doc"
+    "X_B11-THONG BAO THONG TIN VE HO SO GDTP.docx"
   ];
 
   for (const filename of templates) {

@@ -68,8 +68,8 @@ export async function generateDocxBlob(text: string): Promise<Blob> {
       // Preserve leading/trailing spaces inside text block
       const spaceAttr = part.startsWith(' ') || part.endsWith(' ') ? ' xml:space="preserve"' : '';
       const textNode = `<w:t${spaceAttr}>${escapeXml(part)}</w:t>`;
-      const tabNode = index > 0 ? '<w:tab/>' : '';
-      return `${tabNode}<w:r>${textNode}</w:r>`;
+      const tabNode = index > 0 ? '<w:r><w:tab/></w:r>' : '';
+      return `${tabNode}<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/><w:sz w:val="26"/></w:rPr>${textNode}</w:r>`;
     }).join('');
 
     return `<w:p>
